@@ -81,13 +81,12 @@ sync_dir "$DEV_COLLECTOR/tests" "$COLLECTOR_HOME/tests"
 sync_file "$DEV_COLLECTOR/public-sources.toml" "$COLLECTOR_HOME/public-sources.toml"
 sync_file "$DEV_COLLECTOR/collector.toml" "$COLLECTOR_HOME/collector.toml"
 
-# The external-permalink recovery scripts are copied one by one rather than
-# with sync_dir: the runtime scripts/ tree holds restore_deduped.py, which is
-# not in the development tree, and rsync --delete would remove it.
-for script in harvest_external_permalinks.py recover_from_external_seeds.py; do
-  sync_file "$DEV_COLLECTOR/scripts/$script" "$COLLECTOR_HOME/scripts/$script"
+# The collector's scripts/ tree lives in the development copy too (including
+# restore_deduped.py), so it is synced as a whole tree.
+sync_dir "$DEV_COLLECTOR/scripts" "$COLLECTOR_HOME/scripts"
+for script in harvest_external_permalinks.py recover_from_external_seeds.py restore_deduped.py; do
+  [ -f "$COLLECTOR_HOME/scripts/$script" ] && chmod +x "$COLLECTOR_HOME/scripts/$script"
 done
-chmod +x "$COLLECTOR_HOME/scripts/harvest_external_permalinks.py" "$COLLECTOR_HOME/scripts/recover_from_external_seeds.py"
 
 echo "Synced development copy into runtime copy:"
 echo "  $PIPELINE_HOME"
