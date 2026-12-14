@@ -17,6 +17,9 @@ def utc_now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+LENGTH_REVIEW_FLAG = "summary_too_long"
+
+
 class Storage:
     def __init__(self, database_path: str):
         self.database_path = Path(database_path)
@@ -264,40 +267,60 @@ class Storage:
             )
 
     def get_latest_rewritten_items(self, item_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Return the newest usable rewrite for each item id.
+
+        A rewrite that was parked in ``review`` only because its brief was too
+        long is recoverable: ``validate_rewritten`` now trims an over-long brief
+        at a sentence boundary instead of dropping the article. Those rows are
+        reused here so a re-run does not pay for the rewrite again.
+
+        A review row rejected for any other reason (missing rewrite, possible
+        copying, ...) is deliberately NOT reused: the flag is carried over and
+        the item stays in review, exactly as it was before.
+        """
         cached: dict[str, dict[str, Any]] = {}
         unique_item_ids = [item_id for item_id in dict.fromkeys(item_ids) if item_id]
         if not unique_item_ids:
             return cached
         with self.connect() as conn:
             for item_id in unique_item_ids:
-                row = conn.execute(
+                rows = conn.execute(
                     """
-                    select category, selection_reason, core_fact, rewritten_title,
+                    select stage, category, selection_reason, core_fact, rewritten_title,
                            summary, risk_flags_json
                     from processed_items
                     where item_id = ?
-                      and stage in ('rewritten', 'publishable')
+                      and stage in ('rewritten', 'publishable', 'review')
                       and coalesce(rewritten_title, '') != ''
                       and coalesce(summary, '') != ''
                     order by updated_at desc, id desc
-                    limit 1
                     """,
                     (item_id,),
-                ).fetchone()
-                if not row:
-                    continue
-                try:
-                    risk_flags = json.loads(row["risk_flags_json"] or "[]")
-                except json.JSONDecodeError:
-                    risk_flags = []
-                cached[item_id] = {
-                    "category": row["category"] or "",
-                    "selection_reason": row["selection_reason"] or "",
-                    "core_fact": row["core_fact"] or "",
-                    "rewritten_title": row["rewritten_title"] or "",
-                    "summary": row["summary"] or "",
-                    "risk_flags": risk_flags if isinstance(risk_flags, list) else [],
-                }
+                ).fetchall()
+                for row in rows:
+                    try:
+                        risk_flags = json.loads(row["risk_flags_json"] or "[]")
+                    except json.JSONDecodeError:
+                        risk_flags = []
+                    if not isinstance(risk_flags, list):
+                        risk_flags = []
+                    risk_flags = [str(flag) for flag in risk_flags]
+                    if row["stage"] == "review":
+                        # Only a pure length rejection is recoverable.
+                        if set(risk_flags) - {LENGTH_REVIEW_FLAG}:
+                            continue
+                        # The length flag is re-derived by validate_rewritten from
+                        # the summary itself, so it must not be carried over.
+                        risk_flags = [flag for flag in risk_flags if flag != LENGTH_REVIEW_FLAG]
+                    cached[item_id] = {
+                        "category": row["category"] or "",
+                        "selection_reason": row["selection_reason"] or "",
+                        "core_fact": row["core_fact"] or "",
+                        "rewritten_title": row["rewritten_title"] or "",
+                        "summary": row["summary"] or "",
+                        "risk_flags": risk_flags,
+                    }
+                    break
         return cached
 
     def add_filter_event(

@@ -18,6 +18,7 @@ from src.llm.minimax import MiniMaxClient, parse_json_response
 from src.llm.prompts import build_global_selection_prompt, build_rewrite_prompt
 from src.models import NewsItem
 from src.pipeline import run_pipeline, sort_by_source_priority, validate_rewritten
+from src.storage import Storage
 from src.publisher import render_wechat_html
 from src.time_utils import parse_time_value
 
@@ -434,6 +435,71 @@ class RewriteAndAggregationTest(unittest.TestCase):
         self.assertEqual([wechat], review)
         self.assertIn("possible_copying", wechat.risk_flags)
         self.assertNotIn("possible_copying", web.risk_flags)
+
+    def test_validate_rewritten_trims_over_long_summary_instead_of_dropping_article(self):
+        long_brief = (
+            "OpenAI 为 ChatGPT 移动应用推出新版界面，在主屏底部为 Dots 设置独立标签页。"
+            "用户可以把 Codex、Projects 与 Images 等模块固定到主屏上，方便随时调用。"
+        )
+        web = NewsItem(
+            title="门户来源标题",
+            source_type="public_list",
+            rewritten_title="门户来源改写标题",
+            summary=long_brief,
+        )
+        no_boundary = NewsItem(
+            title="没有句界的标题",
+            source_type="public_list",
+            rewritten_title="没有句界的改写标题",
+            summary="无" * 121,
+        )
+
+        publishable, review = validate_rewritten([web, no_boundary])
+
+        self.assertEqual([web], publishable)
+        self.assertNotIn("summary_too_long", web.risk_flags)
+        self.assertLessEqual(len(web.summary), 120)
+        self.assertTrue(web.summary.endswith("\u3002"))
+        self.assertIn("OpenAI", web.summary)
+        self.assertIn("Codex", web.summary)
+        self.assertEqual([no_boundary], review)
+        self.assertIn("summary_too_long", no_boundary.risk_flags)
+
+    def test_rewrite_cache_reuses_a_length_rejected_review_row(self):
+        storage = Storage(str(Path(tempfile.mkdtemp()) / "news.db"))
+        run_id = storage.start_run("20261120")
+        item = NewsItem(
+            id="item-len",
+            title="门户来源标题",
+            source_type="public_list",
+            rewritten_title="门户来源改写标题",
+            summary="一" * 121,
+        )
+        item.risk_flags.append("summary_too_long")
+        storage.upsert_processed(run_id, item, "review")
+
+        cached = storage.get_latest_rewritten_items(["item-len"])
+
+        self.assertIn("item-len", cached)
+        self.assertEqual("门户来源改写标题", cached["item-len"]["rewritten_title"])
+        self.assertNotIn("summary_too_long", cached["item-len"]["risk_flags"])
+
+    def test_rewrite_cache_skips_a_review_row_rejected_for_copying(self):
+        storage = Storage(str(Path(tempfile.mkdtemp()) / "news.db"))
+        run_id = storage.start_run("20261120")
+        item = NewsItem(
+            id="item-copy",
+            title="门户来源标题",
+            source_type="public_list",
+            rewritten_title="门户来源改写标题",
+            summary="二" * 90,
+        )
+        item.risk_flags.append("possible_copying")
+        storage.upsert_processed(run_id, item, "review")
+
+        cached = storage.get_latest_rewritten_items(["item-copy"])
+
+        self.assertNotIn("item-copy", cached)
 
     def test_validate_rewritten_limits_guided_brief_lengths_by_source_type(self):
         wechat = NewsItem(

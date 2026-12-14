@@ -336,10 +336,20 @@ def validate_rewritten(items: list[NewsItem], copy_threshold: int = 20) -> tuple
             _append_risk(item, "missing_rewritten_title")
         if not item.summary.strip():
             _append_risk(item, "missing_summary")
-        if item.summary.strip() and len(item.summary.strip()) > _summary_limit_for_item(item):
-            _append_risk(item, "summary_too_long")
+        # The copy check runs on the full rewritten text, before any truncation.
         if has_long_copy(item, threshold=_copy_threshold_for_item(item, copy_threshold)):
             _append_risk(item, "possible_copying")
+        limit = _summary_limit_for_item(item)
+        if item.summary.strip() and len(item.summary.strip()) > limit:
+            # An over-long brief is a formatting problem, not a content problem.
+            # Dropping the article loses a whole news item over a few characters,
+            # so trim it at a sentence boundary that still fits the limit. Only
+            # text without a clean boundary inside the limit stays in review.
+            trimmed = _trim_summary_to_limit(item.summary, limit)
+            if trimmed:
+                item.summary = trimmed
+            else:
+                _append_risk(item, "summary_too_long")
         # unverified_rumor 不作为发布障碍，只记录在 review 里供参考
         blocking_flags = [f for f in item.risk_flags if f not in ("unverified_rumor",)]
         if blocking_flags:
@@ -350,6 +360,9 @@ def validate_rewritten(items: list[NewsItem], copy_threshold: int = 20) -> tuple
     return publishable, review
 
 
+MIN_TRIMMED_SUMMARY_CHARS = 30
+
+
 def _append_risk(item: NewsItem, flag: str) -> None:
     if flag not in item.risk_flags:
         item.risk_flags.append(flag)
@@ -357,6 +370,26 @@ def _append_risk(item: NewsItem, flag: str) -> None:
 
 def _summary_limit_for_item(item: NewsItem) -> int:
     return 90 if item.source_type == "wechat_mp" else 120
+
+
+def _trim_summary_to_limit(summary: str, limit: int) -> str:
+    """Trim an over-long summary at a sentence boundary that fits ``limit``.
+
+    Returns an empty string when the summary has no sentence boundary inside
+    the limit, so the caller can keep the item in review rather than publish a
+    fragment that ends mid-sentence.
+    """
+    text = (summary or "").strip()
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    for index in range(len(head) - 1, -1, -1):
+        if head[index] in "\u3002\uff01\uff1f\uff1b":
+            trimmed = head[: index + 1].strip()
+            # A very short remainder is not a usable brief either.
+            if len(trimmed) >= MIN_TRIMMED_SUMMARY_CHARS:
+                return trimmed
+    return ""
 
 
 def _copy_threshold_for_item(item: NewsItem, default_threshold: int) -> int:
